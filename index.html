@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>Dẫn đường</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Dẫn đường">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+:root{--ink:#10242b;--paper:#fff;--line:#d9e1e3;--route:#e4572e;--go:#2a9d8f}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;font:16px/1.4 -apple-system,"Helvetica Neue",sans-serif;color:var(--ink)}
+#map{position:absolute;inset:0}
+#nav{position:absolute;z-index:500;left:0;right:0;top:0;padding:calc(env(safe-area-inset-top,0px) + 8px) 10px 10px;background:var(--ink);color:#fff;display:none}
+#nav .row{display:flex;gap:12px;align-items:center}
+#arrow{font-size:44px;line-height:1;width:56px;text-align:center}
+#dist{font-size:28px;font-weight:700}
+#text{font-size:17px;opacity:.92}
+#next{font-size:13px;opacity:.65;margin-top:4px}
+#sheet{position:absolute;z-index:500;left:0;right:0;bottom:0;background:var(--paper);padding:12px 12px calc(env(safe-area-inset-bottom,0px) + 12px);border-radius:14px 14px 0 0;box-shadow:0 -2px 12px rgba(0,0,0,.18);max-height:60%;overflow:auto}
+#q{width:100%;padding:12px;font-size:16px;border:1px solid var(--line);border-radius:10px}
+.btns{display:flex;gap:8px;margin-top:8px}
+button{flex:1;padding:12px;font-size:16px;border:0;border-radius:10px;background:var(--ink);color:#fff}
+button.go{background:var(--go)}
+button.stop{background:var(--route)}
+button.ghost{background:#eef3f4;color:var(--ink)}
+button:focus-visible,input:focus-visible{outline:3px solid #4aa3ff;outline-offset:2px}
+#res{list-style:none;margin:8px 0 0;padding:0}
+#res li{padding:10px 4px;border-top:1px solid var(--line);font-size:15px}
+#info{margin:8px 0 0;font-size:14px;color:#51666d}
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="nav" aria-live="polite">
+  <div class="row"><div id="arrow">↑</div><div><div id="dist"></div><div id="text"></div></div></div>
+  <div id="next"></div>
+</div>
+<div id="sheet">
+  <input id="q" type="search" placeholder="Nhập địa chỉ hoặc tên nơi cần đến" enterkeyhint="search">
+  <ul id="res"></ul>
+  <div class="btns">
+    <button id="bSearch" class="ghost">Tìm</button>
+    <button id="bGo" class="go" disabled>Bắt đầu</button>
+    <button id="bStop" class="stop" style="display:none">Dừng</button>
+  </div>
+  <p id="info">Chạm vào bản đồ để chọn điểm đến, hoặc tìm theo địa chỉ.</p>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const map=L.map('map',{zoomControl:false}).setView([21.03,105.85],13);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'© OpenStreetMap'}).addTo(map);
+
+let me=null,meMark=null,dest=null,destMark=null,routeLine=null,steps=[],coords=[],idx=0,
+    navOn=false,watchId=null,lastReroute=0,spoken={},wake=null,firstFix=true;
+
+const MOD={'left':'rẽ trái','right':'rẽ phải','slight left':'chếch sang trái','slight right':'chếch sang phải',
+ 'sharp left':'rẽ gắt sang trái','sharp right':'rẽ gắt sang phải','uturn':'quay đầu','straight':'đi thẳng'};
+const ARR={'left':'←','right':'→','slight left':'↖','slight right':'↗','sharp left':'↙','sharp right':'↘','uturn':'↩','straight':'↑'};
+
+function hav(a,b){const R=6371000,r=Math.PI/180,
+ dLat=(b[1]-a[1])*r,dLon=(b[0]-a[0])*r,
+ x=Math.sin(dLat/2)**2+Math.cos(a[1]*r)*Math.cos(b[1]*r)*Math.sin(dLon/2)**2;
+ return 2*R*Math.asin(Math.sqrt(x));}
+function fmt(m){return m>=1000?(m/1000).toFixed(1).replace('.',',')+' km':Math.round(m/10)*10+' m';}
+
+function viText(s){
+  const m=s.maneuver,t=m.type,mod=m.modifier,name=s.name?(' vào '+s.name):'';
+  if(t==='depart')return 'Xuất phát'+(s.name?', đi theo '+s.name:'');
+  if(t==='arrive')return 'Bạn đã đến nơi';
+  if(t==='roundabout'||t==='rotary'||t==='roundabout turn')return 'Vào vòng xuyến, ra lối thứ '+(m.exit||1)+name;
+  if(t==='continue'||(t==='new name'&&mod==='straight'))return 'Đi thẳng'+(s.name?' trên '+s.name:'');
+  return (MOD[mod]||'đi tiếp').replace(/^./,c=>c.toUpperCase())+name;
+}
+function arrowOf(s){const t=s.maneuver.type;if(t==='arrive')return '⚑';if(t==='depart')return '↑';
+  if(t.startsWith('round')||t==='rotary')return '⟳';return ARR[s.maneuver.modifier]||'↑';}
+
+function speak(text){
+  if(!('speechSynthesis' in window))return;
+  const u=new SpeechSynthesisUtterance(text);u.lang='vi-VN';u.rate=1;
+  speechSynthesis.speak(u);
+}
+function notify(text){
+  try{if('Notification' in window&&Notification.permission==='granted')
+    new Notification('Dẫn đường',{body:text,tag:'nav'});}catch(e){}
+}
+function say(text){speak(text);notify(text);}
+
+function setMe(lat,lon){
+  me=[lon,lat];
+  if(!meMark)meMark=L.circleMarker([lat,lon],{radius:8,color:'#fff',weight:3,fillColor:'#2a6df4',fillOpacity:1}).addTo(map);
+  else meMark.setLatLng([lat,lon]);
+}
+function setDest(lat,lon,label){
+  dest=[lon,lat];
+  if(destMark)destMark.setLatLng([lat,lon]);else destMark=L.marker([lat,lon]).addTo(map);
+  $('bGo').disabled=false;
+  $('info').textContent=label?('Điểm đến: '+label):'Đã chọn điểm đến trên bản đồ.';
+}
+
+map.on('click',e=>{if(!navOn)setDest(e.latlng.lat,e.latlng.lng)});
+
+async function search(){
+  const q=$('q').value.trim();if(!q)return;
+  $('info').textContent='Đang tìm…';$('res').innerHTML='';
+  try{
+    const r=await fetch('https://nominatim.openstreetmap.org/search?format=jsonv2&countrycodes=vn&limit=5&accept-language=vi&q='+encodeURIComponent(q));
+    const j=await r.json();
+    if(!j.length){$('info').textContent='Không tìm thấy. Thử ghi thêm xã, huyện hoặc tỉnh.';return;}
+    $('info').textContent='Chạm vào một kết quả để chọn.';
+    j.forEach(p=>{const li=document.createElement('li');li.textContent=p.display_name;
+      li.onclick=()=>{setDest(+p.lat,+p.lon,p.display_name);map.setView([p.lat,p.lon],15);$('res').innerHTML='';};
+      $('res').appendChild(li);});
+  }catch(e){$('info').textContent='Không tìm được. Kiểm tra mạng rồi thử lại.';}
+}
+
+async function getRoute(){
+  if(!me||!dest)return false;
+  const u=`https://router.project-osrm.org/route/v1/driving/${me[0]},${me[1]};${dest[0]},${dest[1]}?overview=full&geometries=geojson&steps=true`;
+  try{
+    const r=await fetch(u);const j=await r.json();
+    if(j.code!=='Ok'){$('info').textContent='Không tìm được đường đi tới đó.';return false;}
+    const rt=j.routes[0];
+    coords=rt.geometry.coordinates;steps=rt.legs[0].steps;idx=1;spoken={};
+    if(routeLine)map.removeLayer(routeLine);
+    routeLine=L.polyline(coords.map(c=>[c[1],c[0]]),{color:'#e4572e',weight:6,opacity:.9}).addTo(map);
+    $('info').textContent='Tổng quãng đường '+fmt(rt.distance)+', khoảng '+Math.round(rt.duration/60)+' phút.';
+    return true;
+  }catch(e){$('info').textContent='Lỗi tải lộ trình. Kiểm tra mạng.';return false;}
+}
+
+function offRoute(){
+  let min=1e9;for(let i=0;i<coords.length;i+=1){const d=hav(me,coords[i]);if(d<min)min=d;}
+  return min>80;
+}
+
+function onPos(p){
+  setMe(p.coords.latitude,p.coords.longitude);
+  if(!navOn){if(firstFix){map.setView([p.coords.latitude,p.coords.longitude],15);firstFix=false;}return;}
+  map.panTo([p.coords.latitude,p.coords.longitude],{animate:true});
+  if(!steps.length)return;
+  if(Date.now()-lastReroute>12000&&offRoute()){
+    lastReroute=Date.now();say('Đã lệch lộ trình, đang tìm đường mới');
+    getRoute().then(()=>update());return;
+  }
+  update();
+}
+
+function update(){
+  if(!steps.length||idx>=steps.length)return;
+  let s=steps[idx],d=hav(me,s.maneuver.location);
+  const isArrive=s.maneuver.type==='arrive';
+  if(d<25&&!isArrive&&idx<steps.length-1){idx++;s=steps[idx];d=hav(me,s.maneuver.location);}
+  const txt=viText(s);
+  $('arrow').textContent=arrowOf(s);$('dist').textContent=fmt(d);$('text').textContent=txt;
+  const n=steps[idx+1];$('next').textContent=n?('Sau đó: '+viText(n)):'';
+  const k=idx+'';
+  if(d<=350&&!spoken[k+'a']){spoken[k+'a']=1;say('Sau '+fmt(d)+', '+txt.toLowerCase());}
+  if(d<=60&&!spoken[k+'b']){spoken[k+'b']=1;say(txt);}
+  if(isArrive&&d<30&&!spoken.fin){spoken.fin=1;say('Bạn đã đến nơi');stop(true);}
+}
+
+async function start(){
+  if(!dest)return;
+  speak(' ');
+  if('Notification' in window&&Notification.permission==='default')Notification.requestPermission();
+  $('bGo').textContent='Đang tìm đường…';
+  const go=()=>navigator.geolocation.getCurrentPosition(async p=>{
+    setMe(p.coords.latitude,p.coords.longitude);
+    const ok=await getRoute();$('bGo').textContent='Bắt đầu';
+    if(!ok)return;
+    navOn=true;$('nav').style.display='block';$('bGo').style.display='none';$('bStop').style.display='';
+    $('bSearch').style.display='none';$('q').style.display='none';$('res').innerHTML='';
+    map.fitBounds(routeLine.getBounds(),{padding:[30,30]});
+    try{wake=await navigator.wakeLock.request('screen');}catch(e){}
+    say('Bắt đầu dẫn đường');update();
+  },()=>{$('bGo').textContent='Bắt đầu';$('info').textContent='Chưa có vị trí. Vào Cài đặt > Safari > Vị trí và cho phép.';},
+  {enableHighAccuracy:true,timeout:15000});
+  go();
+}
+function stop(done){
+  navOn=false;steps=[];$('nav').style.display='none';
+  $('bGo').style.display='';$('bStop').style.display='none';
+  $('bSearch').style.display='';$('q').style.display='';
+  if(routeLine){map.removeLayer(routeLine);routeLine=null;}
+  if(wake){wake.release();wake=null;}
+  speechSynthesis&&speechSynthesis.cancel();
+  $('info').textContent=done?'Đã đến nơi. Chọn điểm đến mới nếu cần.':'Đã dừng dẫn đường.';
+}
+
+$('bSearch').onclick=search;
+$('q').addEventListener('keydown',e=>{if(e.key==='Enter')search();});
+$('bGo').onclick=start;
+$('bStop').onclick=()=>stop(false);
+document.addEventListener('visibilitychange',async()=>{
+  if(document.visibilityState==='visible'&&navOn){try{wake=await navigator.wakeLock.request('screen');}catch(e){}}
+});
+if('geolocation' in navigator)watchId=navigator.geolocation.watchPosition(onPos,()=>{},{enableHighAccuracy:true,maximumAge:2000});
+</script>
+</body>
+</html>
